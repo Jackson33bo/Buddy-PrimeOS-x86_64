@@ -1,11 +1,13 @@
-name: Build Buddy APK for PrimeOS x86_64
+name: Build Buddy x86_64 APK
 
 on:
   push:
+    branches: [ "buddy-x86_64-fix", "main", "master" ]
+  pull_request:
   workflow_dispatch:
 
 jobs:
-  build:
+  build-x86_64:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -24,34 +26,55 @@ jobs:
           export ANDROID_SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
           SDKMANAGER="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -name sdkmanager | head -1); fi
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER=$(find "$ANDROID_SDK_ROOT/cmdline-tools" -name sdkmanager | head -n 1); fi
           yes | "$SDKMANAGER" --sdk_root="$ANDROID_SDK_ROOT" "platforms;android-36" "build-tools;34.0.0" "platform-tools" "ndk;26.1.10909125" || true
-          yes | "$SDKMANAGER" --licenses || true
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
           echo "NDK_PATH=$ANDROID_SDK_ROOT/ndk/26.1.10909125" >> $GITHUB_ENV
 
-      - name: Build native libraries for x86_64
+      - name: Build native libraries (x86_64)
         run: |
           export ANDROID_NDK_HOME="$NDK_PATH"
           export ANDROID_SDK_ROOT="$ANDROID_SDK_ROOT"
-          chmod +x native/build-x86_64.sh
+          chmod +x native/build-x86_64.sh native/build.sh build.sh
           bash native/build-x86_64.sh
 
       - name: Build APK (x86_64)
+        env:
+          BUDDY_KEYSTORE: ${{ secrets.BUDDY_KEYSTORE }}
+          BUDDY_KEYSTORE_PASSWORD: ${{ secrets.BUDDY_KEYSTORE_PASSWORD }}
+          BUDDY_KEY_ALIAS: ${{ secrets.BUDDY_KEY_ALIAS }}
+          BUDDY_KEY_PASSWORD: ${{ secrets.BUDDY_KEY_PASSWORD }}
         run: |
           export PATH="$ANDROID_SDK_ROOT/build-tools/34.0.0:$PATH"
           export SDK_JAR="$ANDROID_SDK_ROOT/platforms/android-36/android.jar"
           export ABI=x86_64
-          chmod +x build.sh
-          ABI=x86_64 bash build.sh
+          # If a release keystore is provided as base64 secret, use it.
+          if [ -n "${BUDDY_KEYSTORE_B64:-}" ]; then
+            mkdir -p "$HOME/.buddy-keys"
+            echo "$BUDDY_KEYSTORE_B64" | base64 -d > "$HOME/.buddy-keys/release.jks"
+            export KEYSTORE="$HOME/.buddy-keys/release.jks"
+          fi
+          bash build.sh
+          mv build/buddy-release.apk build/buddy-x86_64-release.apk
 
       - name: Verify APK contains x86_64 libraries
         run: |
-          unzip -l build/buddy-release.apk | grep 'lib/x86_64/' || (echo "ERROR: APK missing x86_64 libs" && exit 1)
-          echo "x86_64 libraries found in APK:"
-          unzip -l build/buddy-release.apk | grep 'lib/x86_64/'
+          echo "== APK libraries =="
+          unzip -l build/buddy-x86_64-release.apk | grep 'lib/' || true
+          echo "== Required x86_64 libs =="
+          for lib in libproot.so libproot-loader.so libtalloc.so libandroid-shmem.so libbuddypty.so; do
+            unzip -l build/buddy-x86_64-release.apk | grep "lib/x86_64/$lib" || (echo "ERROR: missing $lib" && exit 1)
+          done
+          # Must NOT contain arm64 libs
+          if unzip -l build/buddy-x86_64-release.apk | grep 'lib/arm64-v8a/'; then
+            echo "ERROR: APK contains arm64-v8a libraries"
+            exit 1
+          fi
+          echo "OK: x86_64 libraries present, no arm64 libraries."
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Buddy-PrimeOS-x86_64-APK
-          path: build/buddy-release.apk
+          name: Buddy-x86_64-release
+          path: build/buddy-x86_64-release.apk
+          if-no-files-found: error

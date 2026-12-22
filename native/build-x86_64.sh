@@ -25,6 +25,8 @@ fi
 BIN=$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin)
 CC="$BIN/clang --target=x86_64-linux-android30"
 STRIP=$BIN/llvm-strip
+OBJCOPY=$BIN/llvm-objcopy
+OBJDUMP=$BIN/llvm-objdump
 LDPAGE=-Wl,-z,max-page-size=16384
 
 OUT=$HERE/../app/src/main/jniLibs/x86_64
@@ -33,13 +35,31 @@ TP=$HERE/../third_party
 mkdir -p "$OUT" "$WORK/src" "$WORK/lib" "$WORK/include/sys"
 
 finish() { # built file, name in the APK
-  if readelf -dW "$1" | grep -q RUNPATH; then
-    patchelf --remove-rpath "$1" 2>/dev/null || true
+  if command -v readelf >/dev/null 2>&1 && readelf -dW "$1" | grep -q RUNPATH; then
+    if command -v patchelf >/dev/null 2>&1; then patchelf --remove-rpath "$1" 2>/dev/null || true; fi
   fi
   $STRIP --strip-unneeded "$1"
   cp "$1" "$OUT/$2"
   echo "Built $2 (x86_64)"
 }
+
+stt() {
+  $CC -O2 -Wall -fPIE -pie $LDPAGE -I"$TP/sherpa-onnx" -o "$WORK/stt" "$HERE/stt.c" -ldl
+  finish "$WORK/stt" libbuddystt.so
+}
+clshim() {
+  $CC -shared -fPIC -O2 -fvisibility=hidden -Wall -Wextra $LDPAGE -Wl,-soname,libOpenCL.so -Wl,-Bsymbolic \
+    -Wl,--no-undefined -o "$WORK/clshim.so" "$HERE/clshim.c" -ldl
+  finish "$WORK/clshim.so" libbuddyopencl.so
+}
+if [[ ${1:-} == stt ]]; then
+  stt
+  exit 0
+fi
+if [[ ${1:-} == clshim ]]; then
+  clshim
+  exit 0
+fi
 
 [[ -f $TP/proot/src/GNUmakefile && -f $TP/libandroid-shmem/shmem.c ]] \
   || { echo "third_party submodules missing: run git submodule update --init" >&2; exit 1; }

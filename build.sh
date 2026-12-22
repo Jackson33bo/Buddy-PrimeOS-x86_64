@@ -19,7 +19,13 @@ mkdir -p "$OUT/gen" "$OUT/classes" "$OUT/dex"
 
 # proot and the other native libraries are built from source, not kept in git (a checkout that has them but not the
 # newer speech helper builds just that)
-ABI=${ABI:-arm64-v8a}  # arm64-v8a for phones, x86_64 for PrimeOS 2.1
+if [ -z "${ABI:-}" ]; then
+  case "$(uname -m)" in
+    x86_64|amd64) ABI=x86_64 ;;
+    aarch64|arm64) ABI=arm64-v8a ;;
+    *) ABI=arm64-v8a ;;
+  esac
+fi
 NATIVE_BUILD=native/build.sh
 if [[ "$ABI" == x86_64 ]]; then NATIVE_BUILD=native/build-x86_64.sh; fi
 if [[ ! -f $SRC/jniLibs/$ABI/libproot.so ]]; then bash "$NATIVE_BUILD"
@@ -52,10 +58,16 @@ with zipfile.ZipFile(sys.argv[1], "a", zipfile.ZIP_DEFLATED) as z:
     z.write(sys.argv[2], "classes.dex")
     # native libraries (proot for the built-in Linux): lib/<abi>/lib*.so
     jni = sys.argv[3]
+    only_abi = os.environ.get("ABI", "")
     if os.path.isdir(jni):
         for abi in sorted(os.listdir(jni)):
-            for name in sorted(os.listdir(os.path.join(jni, abi))):
-                z.write(os.path.join(jni, abi, name), "lib/%s/%s" % (abi, name))
+            if only_abi and abi != only_abi:
+                continue
+            abi_dir = os.path.join(jni, abi)
+            if not os.path.isdir(abi_dir):
+                continue
+            for name in sorted(os.listdir(abi_dir)):
+                z.write(os.path.join(abi_dir, name), "lib/%s/%s" % (abi, name))
 EOF
 # Local Qwen4 developer builds only. Leave jniLibs and normal packages untouched.
 if [[ -n ${BUDDY_ENGINE_DIR:-} ]]; then

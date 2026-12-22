@@ -364,10 +364,22 @@ final class OnPhone {
     static final Object DOWNLOADS = new Object();
     private static final Object ENGINE_LOCK = new Object(), ENGINE_GET = new Object();
 
+    /** The llama.cpp Android engine is published for arm64 only. */
+    static boolean supportedArch() {
+        for (String abi : Build.SUPPORTED_ABIS) {
+            if ("arm64-v8a".equals(abi)) return true;
+        }
+        return false;
+    }
+
     /** Fetches the engine if it's missing or another version; null when it's there. */
     static String getEngine(Context c) {
         synchronized (ENGINE_GET) {
             if (engineReady(c)) return null;
+            if (!supportedArch()) {
+                return "The on-phone llama.cpp engine is currently available only on arm64 devices (this device: "
+                        + java.util.Arrays.toString(Build.SUPPORTED_ABIS) + ").";
+            }
             boolean sd = snapdragon();
             String err = get(c, "engine", ENGINE_URL + (sd ? "-snapdragon" : "") + ".tar.gz", sd ? SNAPDRAGON_SHA : PLAIN_SHA);
             if (err == null) sp(c).edit().putString("engine", ENGINE).putBoolean("engine_snapdragon", sd).apply();

@@ -27,13 +27,44 @@ import java.util.zip.GZIPInputStream;
  * apps targeting SDK 29+ execute files from the APK's library folder, not from their own storage.
  */
 final class Linux {
-    /** After the server's address (see Mirrors.alpine): the same file on Alpine's own servers and on every mirror. */
-    static final String ALPINE_PATH = "/v3.24/releases/aarch64/alpine-minirootfs-3.24.2-aarch64.tar.gz";
+    /** Alpine version used for the built-in rootfs. */
+    static final String ALPINE_VERSION = "3.24.2";
     /** The DNS servers Buddy's Linux asks unless a mirror is chosen (resolv.conf). */
     static final String DNS = "nameserver 8.8.8.8\nnameserver 1.1.1.1\n";
-    static final String ALPINE_SHA256 = "9bf70a7f18ea44094cbb5f70c58f9af129c8214745743db0e68e5502cc2ce773";
 
     private Linux() {
+    }
+
+    /** Alpine architecture name for this device ("aarch64" or "x86_64"). */
+    static String arch() {
+        for (String abi : android.os.Build.SUPPORTED_ABIS) {
+            if ("x86_64".equals(abi)) return "x86_64";
+            if ("arm64-v8a".equals(abi)) return "aarch64";
+        }
+        String abi = android.os.Build.SUPPORTED_ABIS.length > 0 ? android.os.Build.SUPPORTED_ABIS[0] : "";
+        if (abi.contains("x86_64") || abi.contains("x86-64")) return "x86_64";
+        if (abi.contains("arm64") || abi.contains("aarch64")) return "aarch64";
+        String os = System.getProperty("os.arch", "");
+        if (os.contains("x86_64") || os.contains("amd64")) return "x86_64";
+        return "aarch64";
+    }
+
+    /** Android ABI folder name matching {@link #arch()}. */
+    static String androidAbi() {
+        return "x86_64".equals(arch()) ? "x86_64" : "arm64-v8a";
+    }
+
+    /** After the server's address (see Mirrors.alpine): the same file on Alpine's own servers and on every mirror. */
+    static String alpinePath() {
+        String a = arch();
+        return "/v3.24/releases/" + a + "/alpine-minirootfs-" + ALPINE_VERSION + "-" + a + ".tar.gz";
+    }
+
+    /** SHA-256 of the minirootfs for the current architecture. */
+    static String alpineSha256() {
+        String a = arch();
+        if ("x86_64".equals(a)) return "c5ca053cfe1d85c5b96dff8b9bc57045f7f184a30ffb6b65776409ca90388677";
+        return "9bf70a7f18ea44094cbb5f70c58f9af129c8214745743db0e68e5502cc2ce773"; // aarch64
     }
 
     static File root(Context c) {
@@ -41,19 +72,40 @@ final class Linux {
     }
 
     static boolean installed(Context c) {
-        return new File(root(c), "etc/alpine-release").exists();
+        return new File(root(c), "etc/alpine-release").exists() && archMatches(c);
+    }
+
+    /** True when the installed rootfs matches this device's architecture. */
+    static boolean archMatches(Context c) {
+        File root = root(c);
+        File mark = new File(root, "etc/buddy-arch");
+        if (mark.exists()) {
+            try {
+                String was = new String(java.nio.file.Files.readAllBytes(mark.toPath()), StandardCharsets.UTF_8).trim();
+                return arch().equals(was);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        // Legacy install (no marker): detect from the musl loader the rootfs was built for.
+        boolean hasX64 = new File(root, "lib/ld-musl-x86_64.so.1").exists();
+        boolean hasArm = new File(root, "lib/ld-musl-aarch64.so.1").exists();
+        if (hasX64 || hasArm) return "x86_64".equals(arch()) ? hasX64 : hasArm;
+        return true; // unknown: don't break working installs
     }
 
     /** Downloads, verifies and unpacks Alpine. Safe to call again; it starts over if a previous try didn't finish. */
     static synchronized void install(Context c) throws IOException {
+        ensureNativeLibs(c);
         if (installed(c)) return;
         File root = root(c);
         deleteTree(root);
         root.mkdirs();
         File tgz = new File(c.getCacheDir(), "alpine.tar.gz");
-        download(Mirrors.alpine(c) + ALPINE_PATH, tgz);
+        download(Mirrors.alpine(c) + alpinePath(), tgz);
         String sum = sha256(tgz);
-        if (!ALPINE_SHA256.equals(sum)) {
+        String expected = alpineSha256();
+        if (!expected.equals(sum)) {
             tgz.delete();
             throw new IOException(c.getString(R.string.linux_download_corrupt, sum));
         }
@@ -65,11 +117,23 @@ final class Linux {
         }
         write(new File(staging, "etc/resolv.conf"), DNS);
         write(new File(staging, "etc/hosts"), "127.0.0.1 localhost\n::1 localhost\n");
+        write(new File(staging, "etc/buddy-arch"), arch() + "\n");
         new File(staging, "root").mkdirs();
         new File(staging, "tmp").mkdirs();
         tgz.delete();
         deleteTree(root);
         if (!staging.renameTo(root)) throw new IOException(c.getString(R.string.linux_move_failed));
+    }
+
+    /** Fails early with a clear error when the APK does not contain the native libs for this architecture. */
+    static void ensureNativeLibs(Context c) throws IOException {
+        String lib = c.getApplicationInfo().nativeLibraryDir;
+        File proot = new File(lib, "libproot.so");
+        File loader = new File(lib, "libproot-loader.so");
+        if (!proot.exists() || !loader.exists()) {
+            throw new IOException("Native libraries for " + arch() + " (" + androidAbi() + ") are missing in " + lib
+                    + ". Install the APK built for this architecture.");
+        }
     }
 
     /** The proot command line for running {@code cmd} inside Alpine. */
