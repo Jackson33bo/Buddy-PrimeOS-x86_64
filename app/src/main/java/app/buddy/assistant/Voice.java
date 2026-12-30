@@ -10,11 +10,13 @@ import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
+import android.util.Log;
 
 import java.util.ArrayList;
 
 /** Speech in (Android's recognizer) and speech out (text-to-speech) for chats. Main thread only. */
 final class Voice {
+    private static final String TAG = "BuddyVoice";
     interface Listener {
         void onPartial(String text);
 
@@ -59,6 +61,7 @@ final class Voice {
     private static String boundEngine;
     /** Counts recreated engines: a stale instance's callback (shut down mid-start) must not touch the new one. */
     private static int ttsGen;
+    private static boolean ttsFailureShown;
     private static String pending;
     /**
      * The voice the engine started with (the one chosen in the phone's settings: a Marmalade alias, say). A reply in
@@ -159,7 +162,15 @@ final class Voice {
         // Parakeet on this phone, for the languages it has (its pause is the microphone's loudness: it shows no words
         // while the user talks, so endpoint()'s words rule never ends it)
         if ("parakeet".equals(Prefs.voiceEngine(c)) && Parakeet.supports(lang)) return unwatchOnError(e, Parakeet.listen(c, l));
-        if (!SpeechRecognizer.isRecognitionAvailable(c)) return unwatchOnError(e, c.getString(R.string.voice_no_recognizer));
+        boolean available;
+        try {
+            available = SpeechRecognizer.isRecognitionAvailable(c);
+            Log.i(TAG, "phone recognition service available=" + available);
+        } catch (RuntimeException ex) {
+            Log.e(TAG, "could not query phone speech recognition service", ex);
+            available = false;
+        }
+        if (!available) return unwatchOnError(e, c.getString(R.string.voice_no_recognizer_fallback));
         current = l;
         // Buddy's own recording for the mic by hand; hands-free listening (cards, talk, notes) as before, on the
         // recognizer's own microphone
@@ -219,92 +230,119 @@ final class Voice {
             }
         }
         phonePartial = "";
-        l.onStatus(phoneCap != null ? null : c.getString(R.string.voice_starting));
-        recognizer = SpeechRecognizer.createSpeechRecognizer(c.getApplicationContext());
-        recognizer.setRecognitionListener(new RecognitionListener() {
-            @Override
-            public void onPartialResults(Bundle b) {
-                if (phoneRun != run) return; // (abandoned: started again on its own microphone)
-                String t = best(b);
-                if (t != null && !t.trim().isEmpty() && current == l) {
-                    if (!t.equals(phonePartial)) phonePartialAt = android.os.SystemClock.uptimeMillis();
-                    phonePartial = t;
+        l.onStatus(phoneCap != null && phoneCap.ready ? null : c.getString(R.string.voice_starting));
+        final MicServer.Capture captureForRun = phoneCap;
+        try {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(c.getApplicationContext());
+            if (recognizer == null) throw new IllegalStateException("createSpeechRecognizer returned null");
+            recognizer.setRecognitionListener(new RecognitionListener() {
+                @Override
+                public void onPartialResults(Bundle b) {
+                    if (phoneRun != run) return; // (abandoned: started again on its own microphone)
+                    String t = best(b);
+                    if (t != null && !t.trim().isEmpty() && current == l) {
+                        if (!t.equals(phonePartial)) phonePartialAt = android.os.SystemClock.uptimeMillis();
+                        phonePartial = t;
+                    }
+                    if (t != null && current == l) l.onPartial(t);
                 }
-                if (t != null && current == l) l.onPartial(t);
-            }
 
-            @Override
-            public void onResults(Bundle b) {
-                if (phoneRun != run) return; // (abandoned: started again on its own microphone)
-                String t = best(b);
-                if ((t == null || t.trim().isEmpty()) && keepHeard && !phonePartial.trim().isEmpty()) t = phonePartial;
-                finish();
-                if (t != null && !t.trim().isEmpty()) l.onFinal(t.trim());
-                else l.onEnd(c.getString(R.string.voice_didnt_catch));
-            }
-
-            @Override
-            public void onError(int error) {
-                if (phoneRun != run) return; // (abandoned: started again on its own microphone)
-                String said = phonePartial;
-                finish();
-                if (keepHeard && !said.trim().isEmpty()
-                        && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
-                    l.onFinal(said.trim()); // (heard, then "no match" at the end of Buddy's audio: the words stand)
-                    return;
+                @Override
+                public void onResults(Bundle b) {
+                    if (phoneRun != run) return; // (abandoned: started again on its own microphone)
+                    String t = best(b);
+                    Log.i(TAG, "SpeechRecognizer returned " + (t == null ? "no final text" : "final text"));
+                    if ((t == null || t.trim().isEmpty()) && keepHeard && !phonePartial.trim().isEmpty()) t = phonePartial;
+                    if ((t == null || t.trim().isEmpty()) && captureForRun != null && captureForRun.failure != null) {
+                        finish();
+                        l.onEnd(c.getString(R.string.voice_audio_unavailable));
+                        return;
+                    }
+                    finish();
+                    if (t != null && !t.trim().isEmpty()) l.onFinal(t.trim());
+                    else l.onEnd(c.getString(R.string.voice_didnt_catch));
                 }
-                l.onEnd(error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
-                        ? c.getString(R.string.voice_didnt_catch) : error == SpeechRecognizer.ERROR_CLIENT ? null
-                        : c.getString(R.string.voice_error, error));
-            }
 
-            @Override
-            public void onReadyForSpeech(Bundle b) {
-                if (phoneRun != run) return; // (abandoned: started again on its own microphone)
-                phoneReadyAt = android.os.SystemClock.uptimeMillis();
-                if (current == l) l.onStatus(null);
-            }
+                @Override
+                public void onError(int error) {
+                    if (phoneRun != run) return; // (abandoned: started again on its own microphone)
+                    String said = phonePartial;
+                    Log.w(TAG, "SpeechRecognizer error=" + error + (captureForRun != null && captureForRun.failure != null
+                            ? ", microphone=" + captureForRun.failure : ""));
+                    finish();
+                    if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                        l.onEnd(c.getString(R.string.voice_mic_needed));
+                        return;
+                    }
+                    if (captureForRun != null && captureForRun.failure != null) {
+                        l.onEnd(c.getString(R.string.voice_audio_unavailable));
+                        return;
+                    }
+                    if (keepHeard && !said.trim().isEmpty()
+                            && (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)) {
+                        l.onFinal(said.trim()); // (heard, then "no match" at the end of Buddy's audio: the words stand)
+                        return;
+                    }
+                    l.onEnd(error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                            ? c.getString(R.string.voice_didnt_catch) : error == SpeechRecognizer.ERROR_CLIENT ? null
+                            : c.getString(R.string.voice_error, error));
+                }
 
-            @Override
-            public void onRmsChanged(float rms) { // about -2 (quiet) to 10 dB (loud)
-                if (phoneRun != run) return; // (abandoned: started again on its own microphone)
-                if (current == l && phoneCap == null) l.onLevel(Math.max(0f, Math.min(1f, (rms + 2f) / 12f)));
-            }
+                @Override
+                public void onReadyForSpeech(Bundle b) {
+                    if (phoneRun != run) return; // (abandoned: started again on its own microphone)
+                    Log.i(TAG, "SpeechRecognizer ready; capture=" + (captureForRun != null));
+                    phoneReadyAt = android.os.SystemClock.uptimeMillis();
+                    if (current == l) l.onStatus(null);
+                }
 
-            @Override public void onBeginningOfSpeech() {}
-            @Override public void onBufferReceived(byte[] buf) {}
-            @Override
-            public void onEndOfSpeech() {
-                if (phoneRun != run) return; // (abandoned: started again on its own microphone)
-                if (current == l) l.onStatus(c.getString(R.string.voice_finishing));
+                @Override
+                public void onRmsChanged(float rms) { // about -2 (quiet) to 10 dB (loud)
+                    if (phoneRun != run) return; // (abandoned: started again on its own microphone)
+                    if (current == l && phoneCap == null) l.onLevel(Math.max(0f, Math.min(1f, (rms + 2f) / 12f)));
+                }
+
+                @Override public void onBeginningOfSpeech() {}
+                @Override public void onBufferReceived(byte[] buf) {}
+                @Override
+                public void onEndOfSpeech() {
+                    if (phoneRun != run) return; // (abandoned: started again on its own microphone)
+                    if (current == l) l.onStatus(c.getString(R.string.voice_finishing));
+                }
+                @Override public void onEvent(int type, Bundle b) {}
+            });
+            Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                    .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                    .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang);
+            ArrayList<String> langs = new ArrayList<>(java.util.Arrays.asList(Prefs.voiceLangs(c).split(",")));
+            if (langs.size() > 1 && android.os.Build.VERSION.SDK_INT >= 33) {
+                // detect which of the user's languages is being spoken
+                i.putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
+                        .putExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, langs);
             }
-            @Override public void onEvent(int type, Bundle b) {}
-        });
-        Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                .putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-                .putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
-                .putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang);
-        ArrayList<String> langs = new ArrayList<>(java.util.Arrays.asList(Prefs.voiceLangs(c).split(",")));
-        if (langs.size() > 1 && android.os.Build.VERSION.SDK_INT >= 33) {
-            // detect which of the user's languages is being spoken
-            i.putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_DETECTION, true)
-                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_DETECTION_ALLOWED_LANGUAGES, langs);
+            if (langs.size() > 1 && android.os.Build.VERSION.SDK_INT >= 34) {
+                // and follow a switch of language mid-sentence
+                i.putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_BALANCED)
+                        .putExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, langs);
+            }
+            if (phoneIn != null) {
+                i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, phoneIn)
+                        .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
+                        .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
+                        .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1);
+            }
+            phoneReadyAt = 0;
+            recognizer.startListening(i);
+        } catch (RuntimeException ex) {
+            Log.e(TAG, "phone SpeechRecognizer failed to start", ex);
+            if (phoneRun == run) {
+                finish();
+                l.onEnd(c.getString(R.string.voice_no_recognizer_fallback));
+            }
         }
-        if (langs.size() > 1 && android.os.Build.VERSION.SDK_INT >= 34) {
-            // and follow a switch of language mid-sentence
-            i.putExtra(RecognizerIntent.EXTRA_ENABLE_LANGUAGE_SWITCH, RecognizerIntent.LANGUAGE_SWITCH_BALANCED)
-                    .putExtra(RecognizerIntent.EXTRA_LANGUAGE_SWITCH_ALLOWED_LANGUAGES, langs);
-        }
-        if (phoneIn != null) {
-            i.putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE, phoneIn)
-                    .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_ENCODING, android.media.AudioFormat.ENCODING_PCM_16BIT)
-                    .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_SAMPLING_RATE, 16000)
-                    .putExtra(RecognizerIntent.EXTRA_AUDIO_SOURCE_CHANNEL_COUNT, 1);
-        }
-        phoneReadyAt = 0;
-        recognizer.startListening(i);
     }
 
     private static long phoneReadyAt;
@@ -324,7 +362,11 @@ final class Voice {
                     notReading(c);
                     phoneRun = null; // (its callbacks dropped)
                     if (recognizer != null) {
-                        recognizer.destroy();
+                        try {
+                            recognizer.destroy();
+                        } catch (RuntimeException e) {
+                            Log.w(TAG, "SpeechRecognizer destroy failed", e);
+                        }
                         recognizer = null;
                     }
                     k.end();
@@ -514,11 +556,23 @@ final class Voice {
             phoneCap.stop();
             final SpeechRecognizer r = recognizer;
             ends.postDelayed(() -> {
-                if (recognizer == r && r != null) r.stopListening(); // (in case it waits for more)
+                if (recognizer == r && r != null) {
+                    try {
+                        r.stopListening(); // (in case it waits for more)
+                    } catch (RuntimeException e) {
+                        Log.w(TAG, "SpeechRecognizer stopListening failed", e);
+                    }
+                }
             }, 4500); // (after the trailing silence and the words settling)
             return;
         }
-        if (recognizer != null) recognizer.stopListening();
+        if (recognizer != null) {
+            try {
+                recognizer.stopListening();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "SpeechRecognizer stopListening failed", e);
+            }
+        }
     }
 
     /**
@@ -574,13 +628,20 @@ final class Voice {
             return;
         }
         Listener l = current;
-        if (recognizer != null) recognizer.cancel();
+        if (recognizer != null) {
+            try {
+                recognizer.cancel();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "SpeechRecognizer cancel failed", e);
+            }
+        }
         finish();
         if (l != null) l.onEnd(null);
     }
 
     private static void finish() {
         current = null;
+        phoneRun = null;
         if (phoneCap != null) {
             phoneCap.end();
             phoneCap = null;
@@ -593,7 +654,11 @@ final class Voice {
             phoneIn = null;
         }
         if (recognizer != null) {
-            recognizer.destroy();
+            try {
+                recognizer.destroy();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "SpeechRecognizer destroy failed", e);
+            }
             recognizer = null;
         }
     }
@@ -664,13 +729,22 @@ final class Voice {
             ttsReady = false;
         }
         if (tts == null) {
+            AudioInput.logOutputs(app, "phone TTS");
             boundEngine = wanted;
+            Log.i(TAG, "initializing phone TTS; engine=" + (wanted == null ? "system default" : wanted));
             pending = clean;
             final boolean pinned = !Prefs.ttsEngine(app).isEmpty();
             final int gen = ++ttsGen;
-            tts = wanted == null
-                    ? new TextToSpeech(app, status -> initPhoneTts(app, status, pinned, gen))
-                    : new TextToSpeech(app, status -> initPhoneTts(app, status, pinned, gen), wanted);
+            try {
+                tts = wanted == null
+                        ? new TextToSpeech(app, status -> initPhoneTts(app, status, pinned, gen))
+                        : new TextToSpeech(app, status -> initPhoneTts(app, status, pinned, gen), wanted);
+                if (tts == null) throw new IllegalStateException("TextToSpeech constructor returned null");
+            } catch (RuntimeException e) {
+                Log.e(TAG, "TextToSpeech initialization failed for " + (wanted == null ? "system default" : wanted), e);
+                tts = null;
+                initPhoneTts(app, TextToSpeech.ERROR, pinned, gen);
+            }
         } else if (ttsReady) {
             say(clean);
         } else {
@@ -683,6 +757,8 @@ final class Voice {
         ttsReady = status == TextToSpeech.SUCCESS && tts != null;
         userVoice = null;
         if (ttsReady) {
+            ttsFailureShown = false;
+            Log.i(TAG, "TextToSpeech initialized; engine=" + (boundEngine == null ? "system default" : boundEngine));
             try {
                 userVoice = tts.getVoice() != null ? tts.getVoice() : tts.getDefaultVoice();
             } catch (Exception ignored) {
@@ -691,7 +767,8 @@ final class Voice {
                 tts.setAudioAttributes(new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_ASSISTANT)
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
-            } catch (Exception ignored) {
+            } catch (RuntimeException e) {
+                Log.w(TAG, "TTS audio attributes could not be applied", e);
             }
             String text = pending;
             pending = null;
@@ -700,7 +777,21 @@ final class Voice {
         }
         String text = pending;
         pending = null;
-        if (!pinned) return; // (the phone's own default failed too: nothing more to try)
+        Log.e(TAG, "TextToSpeech initialization status=" + status + ", engine=" + boundEngine);
+        if (!pinned) {
+            try {
+                if (tts != null) tts.shutdown();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "failed TTS engine shutdown", e);
+            }
+            tts = null;
+            boundEngine = null;
+            if (!ttsFailureShown) {
+                ttsFailureShown = true;
+                android.widget.Toast.makeText(app, R.string.voice_tts_unavailable, android.widget.Toast.LENGTH_LONG).show();
+            }
+            return; // the next read-aloud request attempts initialization again
+        }
         // the engine the user pinned can't speak (uninstalled, or its data missing): drop it and read with the phone's
         // default instead, once this failed instance is out of the way
         Prefs.setTtsEngine(app, "");
@@ -708,7 +799,8 @@ final class Voice {
             if (gen != ttsGen) return;
             try {
                 if (tts != null) tts.shutdown();
-            } catch (Exception ignored) {
+            } catch (RuntimeException e) {
+                Log.w(TAG, "failed pinned TTS engine shutdown", e);
             }
             tts = null;
             ttsReady = false;
@@ -805,36 +897,67 @@ final class Voice {
             new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                 // (listening began while the language was being found, or the engine started: not over the user)
                 if (tts == null || !ttsReady || listening()) return;
-                android.speech.tts.Voice mine = userVoice;
-                if (loc != null && mine != null && mine.getLocale() != null
-                        && mine.getLocale().getLanguage().equals(loc.getLanguage())) {
-                    try { // back in the user's language: the user's own voice again
-                        if (!mine.equals(tts.getVoice())) tts.setVoice(mine);
-                    } catch (Exception ignored) {
-                    }
-                } else if (loc != null) {
-                    java.util.Locale now = null;
-                    try {
-                        android.speech.tts.Voice v = tts.getVoice();
-                        if (v == null) v = tts.getDefaultVoice();
-                        if (v != null) now = v.getLocale();
-                    } catch (Exception ignored) {
-                    }
-                    if (now == null) {
+                try {
+                    android.speech.tts.Voice mine = userVoice;
+                    if (loc != null && mine != null && mine.getLocale() != null
+                            && mine.getLocale().getLanguage().equals(loc.getLanguage())) {
+                        try { // back in the user's language: the user's own voice again
+                            if (!mine.equals(tts.getVoice())) {
+                                int result = tts.setVoice(mine);
+                                if (result != TextToSpeech.SUCCESS) Log.w(TAG, "TTS rejected saved voice with status " + result);
+                            }
+                        } catch (RuntimeException e) {
+                            Log.w(TAG, "TTS could not restore saved voice", e);
+                        }
+                    } else if (loc != null) {
+                        java.util.Locale now = null;
                         try {
-                            now = tts.getLanguage();
+                            android.speech.tts.Voice v = tts.getVoice();
+                            if (v == null) v = tts.getDefaultVoice();
+                            if (v != null) now = v.getLocale();
                         } catch (Exception ignored) {
                         }
+                        if (now == null) {
+                            try {
+                                now = tts.getLanguage();
+                            } catch (Exception ignored) {
+                            }
+                        }
+                        // (an engine that doesn't say which language it has is left alone: the user's choice is safer)
+                        boolean same = now == null || now.getLanguage().isEmpty()
+                                || now.getLanguage().equals(loc.getLanguage());
+                        if (!same && tts.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE) {
+                            String region = region(loc.getLanguage());
+                            int result = tts.setLanguage(region.isEmpty() ? loc : new java.util.Locale(loc.getLanguage(), region));
+                            if (result < TextToSpeech.LANG_AVAILABLE) {
+                                Log.w(TAG, "TTS rejected language " + loc.toLanguageTag() + " with status " + result);
+                            }
+                        }
                     }
-                    // (an engine that doesn't say which language it has is left alone: the user's choice is safer)
-                    boolean same = now == null || now.getLanguage().isEmpty()
-                            || now.getLanguage().equals(loc.getLanguage());
-                    if (!same && tts.isLanguageAvailable(loc) >= TextToSpeech.LANG_AVAILABLE) {
-                        String region = region(loc.getLanguage());
-                        tts.setLanguage(region.isEmpty() ? loc : new java.util.Locale(loc.getLanguage(), region));
+                    int result = tts.speak(text, TextToSpeech.QUEUE_ADD, new Bundle(), "buddy-" + System.nanoTime());
+                    if (result != TextToSpeech.SUCCESS) {
+                        Log.e(TAG, "TTS speak failed with status " + result + ", engine=" + boundEngine);
+                        ttsReady = false;
+                        try { tts.shutdown(); } catch (RuntimeException ignored) {}
+                        tts = null;
+                        boundEngine = null;
+                        if (!ttsFailureShown) {
+                            ttsFailureShown = true;
+                            android.widget.Toast.makeText(c, R.string.voice_tts_unavailable, android.widget.Toast.LENGTH_LONG).show();
+                        }
+                    }
+                } catch (RuntimeException e) {
+                    Log.e(TAG, "TTS language selection or playback failed", e);
+                    ttsGen++;
+                    ttsReady = false;
+                    try { tts.shutdown(); } catch (RuntimeException ignored) {}
+                    tts = null;
+                    boundEngine = null;
+                    if (!ttsFailureShown) {
+                        ttsFailureShown = true;
+                        android.widget.Toast.makeText(c, R.string.voice_tts_unavailable, android.widget.Toast.LENGTH_LONG).show();
                     }
                 }
-                tts.speak(text, TextToSpeech.QUEUE_ADD, new Bundle(), "buddy-" + System.nanoTime());
             });
         }, "tts-language").start();
     }
@@ -857,12 +980,23 @@ final class Voice {
 
     /** Buddy is reading something aloud (phone voice or ChatGPT's). */
     static boolean isSpeaking() {
-        return CodexSpeech.active() || ElevenLabs.active() || (tts != null && ttsReady && tts.isSpeaking());
+        try {
+            return CodexSpeech.active() || ElevenLabs.active() || (tts != null && ttsReady && tts.isSpeaking());
+        } catch (RuntimeException e) {
+            Log.w(TAG, "TTS speaking state unavailable", e);
+            return CodexSpeech.active() || ElevenLabs.active();
+        }
     }
 
     static void stopSpeaking() {
         CodexSpeech.stop();
         ElevenLabs.stop();
-        if (tts != null && ttsReady) tts.stop();
+        if (tts != null && ttsReady) {
+            try {
+                tts.stop();
+            } catch (RuntimeException e) {
+                Log.w(TAG, "TTS stop failed", e);
+            }
+        }
     }
 }

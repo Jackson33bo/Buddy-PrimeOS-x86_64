@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_no_recognizer_fallback">No Android speech recognition service is available. If configured, try Parakeet or a connected dictation engine in Voice settings.</string>
+    <string name="voice_audio_unavailable">The microphone input is unavailable. Check that Bliss OS has an input device enabled, then try again.</string>
+    <string name="voice_tts_unavailable">No working Android text-to-speech engine is available. Enable or install one in system settings, then try again.</string>
+</resources>

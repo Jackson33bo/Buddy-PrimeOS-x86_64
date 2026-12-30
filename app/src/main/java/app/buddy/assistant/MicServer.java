@@ -4,7 +4,7 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.media.AudioFormat;
 import android.media.AudioRecord;
-import android.media.MediaRecorder;
+import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -25,6 +25,7 @@ import java.security.SecureRandom;
  */
 final class MicServer {
     static final int PORT = 8766;
+    private static final String TAG = "BuddyAudio";
 
     interface Host {
         /** The microphone permission is missing: ask for it on screen. */
@@ -47,6 +48,9 @@ final class MicServer {
     static final class Capture {
         final java.util.ArrayList<byte[]> chunks = new java.util.ArrayList<>();
         volatile boolean on = true, recording = true;
+        volatile boolean ready;
+        /** A read failed after the device was opened; kept for the recognizer's end message/log. */
+        volatile String failure;
         /** A recorder has received everything captured, after the capture stopped. */
         volatile boolean drained;
         /** Since when a write to the phone's recognizer has been waiting (0: none): it isn't reading Buddy's audio. */
@@ -114,6 +118,7 @@ final class MicServer {
             }
             server = new ServerSocket(PORT, 4, InetAddress.getByName("127.0.0.1"));
         } catch (IOException e) {
+            Log.e(TAG, "could not start Linux microphone server", e);
             server = null;
             return;
         }
@@ -156,30 +161,33 @@ final class MicServer {
      * itself); its loudness goes to lv. Null if the microphone isn't available.
      */
     static Capture capture(Context c, Levels lv) {
-        if (c.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return null;
         int rate = 16000, ch = AudioFormat.CHANNEL_IN_MONO;
-        int min = AudioRecord.getMinBufferSize(rate, ch, AudioFormat.ENCODING_PCM_16BIT);
-        final AudioRecord r;
-        try {
-            r = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, ch, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, rate));
-            if (r.getState() != AudioRecord.STATE_INITIALIZED) {
-                r.release();
-                return null;
-            }
-            r.startRecording();
-        } catch (Exception e) {
-            return null;
-        }
+        final AudioRecord r = AudioInput.open(c, "dictation capture", rate, ch, AudioFormat.ENCODING_PCM_16BIT);
+        if (r == null) return null;
         final Capture k = new Capture();
         k.levels = lv;
         cur = k;
         Thread t = new Thread(() -> {
             byte[] buf = new byte[1280]; // 40 ms
             long kept = 0;
+            long started = android.os.SystemClock.uptimeMillis();
             while (k.recording) {
-                int n = r.read(buf, 0, buf.length);
-                if (n < 0) break;
-                if (n == 0) continue;
+                int n = k.ready ? AudioInput.read(r, "dictation capture", buf)
+                        : AudioInput.readAvailable(r, "dictation capture", buf);
+                if (n < 0) {
+                    k.failure = "AudioRecord.read returned " + n;
+                    break;
+                }
+                if (n == 0) {
+                    if (!k.ready && android.os.SystemClock.uptimeMillis() - started > 2500) {
+                        k.failure = "AudioRecord produced no PCM frames after start";
+                        Log.e(TAG, "dictation capture: no PCM frames after 2500 ms; microphone unavailable");
+                        break;
+                    }
+                    android.os.SystemClock.sleep(10);
+                    continue;
+                }
+                k.ready = true;
                 // all of it is kept (recorders and Redo replay it from the start): at most this much, then it stops
                 if ((kept += n) > MicRules.CAPTURE_MAX_BYTES) break;
                 byte[] chunk = java.util.Arrays.copyOf(buf, n);
@@ -313,6 +321,7 @@ final class MicServer {
             int rate = p.length > 1 ? Integer.parseInt(p[1]) : 16000;
             int channels = p.length > 2 && "2".equals(p[2]) ? 2 : 1;
             if (c.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                Log.w(TAG, "Linux microphone server: runtime microphone permission missing");
                 Host h = host;
                 if (h != null) h.needMicPermission();
                 return;
@@ -323,24 +332,24 @@ final class MicServer {
                 return;
             }
             int chMask = channels == 2 ? AudioFormat.CHANNEL_IN_STEREO : AudioFormat.CHANNEL_IN_MONO;
-            int min = AudioRecord.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
-            rec = new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, chMask,
-                    AudioFormat.ENCODING_PCM_16BIT, Math.max(min, rate)); // ~0.5 s of buffer
-            if (rec.getState() != AudioRecord.STATE_INITIALIZED) return;
-            rec.startRecording();
+            rec = AudioInput.open(c, "Linux microphone server", rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+            if (rec == null) return;
             listening(+1);
             OutputStream out = s.getOutputStream();
-            byte[] buf = new byte[Math.max(min, 3200)];
+            byte[] buf = new byte[Math.max(3200, rate * channels)];
             while (server != null) {
-                int n = rec.read(buf, 0, buf.length);
-                if (n < 0) break;
+                int n = AudioInput.read(rec, "Linux microphone server", buf);
+                if (n < 0) {
+                    break;
+                }
                 if (n > 0) {
                     out.write(buf, 0, n); // throws once the program stops reading (recording done)
                     Levels lv = levels;
                     if (lv != null) lv.onLevel(loudness(buf, n));
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            Log.e(TAG, "Linux microphone client failed", e);
         } finally {
             if (rec != null) {
                 try {

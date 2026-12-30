@@ -754,33 +754,47 @@ final class CodexLive {
         if (recording) return true;
         if (!Voice.micAllowed(app)) return false;
         int rate = 16000, ch = AudioFormat.CHANNEL_IN_MONO;
-        int min = AudioRecord.getMinBufferSize(rate, ch, AudioFormat.ENCODING_PCM_16BIT);
-        final AudioRecord r;
+        final AudioRecord r = AudioInput.open(app, "ChatGPT live microphone", rate, ch,
+                AudioFormat.ENCODING_PCM_16BIT, MediaRecorder.AudioSource.VOICE_COMMUNICATION);
+        if (r == null) return false;
+        byte[] first = new byte[1280]; // 40 ms: verify a real read before telling the WebView capture is ready
+        int firstRead = 0;
+        long probeUntil = android.os.SystemClock.uptimeMillis() + 350;
+        while (firstRead == 0 && android.os.SystemClock.uptimeMillis() < probeUntil) {
+            firstRead = AudioInput.readAvailable(r, "ChatGPT live microphone", first);
+            if (firstRead == 0) android.os.SystemClock.sleep(10);
+        }
+        if (firstRead <= 0) {
+            try { r.stop(); } catch (Exception ignored) {}
+            r.release();
+            log("fallback recording: no microphone samples were available");
+            return false;
+        }
         try {
-            r = new AudioRecord(MediaRecorder.AudioSource.VOICE_COMMUNICATION, rate, ch, AudioFormat.ENCODING_PCM_16BIT, Math.max(min, rate));
-            if (r.getState() != AudioRecord.STATE_INITIALIZED) {
-                r.release();
-                return false;
-            }
             if (android.media.audiofx.AcousticEchoCanceler.isAvailable()) {
                 android.media.audiofx.AcousticEchoCanceler aec = android.media.audiofx.AcousticEchoCanceler.create(r.getAudioSessionId());
                 if (aec != null) aec.setEnabled(true);
                 log("fallback recording: echo canceller " + (aec != null));
             }
-            r.startRecording();
         } catch (Exception e) {
             log("fallback recording failed: " + e);
+            try { r.stop(); } catch (Exception ignored) {}
+            r.release();
             return false;
         }
         synchronized (chunks) {
             chunks.clear();
+            chunks.add(java.util.Arrays.copyOf(first, firstRead));
         }
         recording = true;
         new Thread(() -> {
             byte[] buf = new byte[1280]; // 40 ms
             while (recording) {
-                int n = r.read(buf, 0, buf.length);
-                if (n < 0) break;
+                int n = AudioInput.read(r, "ChatGPT live microphone", buf);
+                if (n < 0) {
+                    log("fallback recording: microphone input failed with " + n);
+                    break;
+                }
                 if (n == 0) continue;
                 synchronized (chunks) {
                     chunks.add(java.util.Arrays.copyOf(buf, n));
