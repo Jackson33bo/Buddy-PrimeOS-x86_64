@@ -12,6 +12,8 @@
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <!-- Audio is optional: Buddy remains installable on Bliss OS and other systems without a physical mic. -->
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <!-- Developer mode: open the installer for apps the agent builds (install_apk) -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- Lets the setup screen ask Android to stop battery optimization for Buddy -->
